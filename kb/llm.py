@@ -171,10 +171,10 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None, timeout=90.0, max_retries=0)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
@@ -247,18 +247,22 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         return row["text"]
 
     fn = _PROVIDERS[provider]
-    t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(8):
         try:
+            t0 = time.time()
             text, tin, tout = fn(model, system, prompt, max_tokens)
+            sec = time.time() - t0
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            msg = str(exc) + str(getattr(exc, "body", ""))
+            if attempt == 7 or provider == "stub" or "PerDay" in msg or "per day" in msg.lower():
                 raise
-            wait = 2 ** attempt * 3
+            if "429" in str(exc) or "RateLimit" in type(exc).__name__:
+                wait = min(65, 15 * (attempt + 1))
+            else:
+                wait = min(60, 2 ** attempt * 3)
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
             time.sleep(wait)
-    sec = time.time() - t0
     u.seconds += sec
     u.calls += 1
     u.input_tokens += tin
